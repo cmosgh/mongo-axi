@@ -8,6 +8,7 @@ It cannot change data. For writing to a **local** dev database there is a separa
 npm install -g mongo-axi
 printf %s "$DB_PASSWORD" | mongo-axi auth login --profile dev --host 127.0.0.1 --user app --auth-source admin -d shop --password-stdin
 mongo-axi                       # live overview: server, then the default database's collections
+mongo-axi databases --all          # every database with collection counts and sizes
 mongo-axi collections --sort size
 mongo-axi describe orders customers
 mongo-axi find orders '{status: "paid", created_at: {$gte: ISODate("2026-10-01")}}' --sort '{created_at: -1}'
