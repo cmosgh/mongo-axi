@@ -59,8 +59,8 @@ jobs:
       - if: steps.registry.outputs.published == 'false'
         working-directory: packages/${{ matrix.package }}
         run: npm publish --provenance --ignore-scripts
-      - if: steps.registry.outputs.published == 'false'
-        name: npm has this tag's README
+      # Also on a rerun after the version is on npm: a failed check must not be skipped.
+      - name: npm has this tag's README
         run: node scripts/check-readme.mjs --npm "${GITHUB_REF_NAME#v}" --package ${{ matrix.package }}
 
   github-release:

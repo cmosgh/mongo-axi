@@ -43,5 +43,10 @@
     "onlyBuiltDependencies": [
       "esbuild"
     ]
+  },
+  "readmeCheck": {
+    "inherit": {
+      "mongo-rw-axi": "mongo-axi"
+    }
   }
 }

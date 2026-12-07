@@ -3,7 +3,7 @@
 //   node scripts/check-readme.mjs              after `build`: commands, flags, versions, Other AXI tools block
 //   node scripts/check-readme.mjs --npm <ver>  after publish: npm has the README of this tag (npm links spliced in)
 //   --package <name> limits either mode to one package of a monorepo
-// package.json "readmeCheck": { "ignoreFlags": ["--x"], "ignoreCommands": ["y"] } silences known exceptions.
+// package.json "readmeCheck": { "ignoreFlags": ["--x"], "ignoreCommands": ["y"], "inherit": { "<pkg>": "<sibling>" } }.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,7 +58,13 @@ function listed(help, header) {
   const lines = help.split("\n");
   const i = lines.findIndex((l) => new RegExp(`^${header}\\[\\d+\\]:`).test(l));
   if (i === -1) return [];
-  return splitTop(lines[i + 1] ?? "")
+  // The list may wrap over several indented lines.
+  const body = [];
+  for (let j = i + 1; j < lines.length && /^\s+\S/.test(lines[j]); j++) {
+    if (j > i + 1 && (!/^\s+[a-z][a-z0-9-]*(\s|,|$)/.test(lines[j]) || / = /.test(lines[j]))) break;
+    body.push(lines[j].trim());
+  }
+  return splitTop(body.join(", "))
     .map((item) => [item.replace(/^\(none\)=.*/, "").split(/[\s=]/)[0], ...[...item.matchAll(/\balias ([a-z][a-z0-9-]*)/g)].map((m) => m[1])])
     .filter(([name]) => /^[a-z][a-z0-9-]*$/.test(name));
 }
@@ -66,11 +72,15 @@ function listed(help, header) {
 const FLAG = /(?<![\w-])--[a-z][a-z0-9-]*/g;
 const flagsOf = (text) => new Set(text.match(FLAG) ?? []);
 
+/** `<bin> [args] --help`; throws with the CLI's own error when it cannot start (missing dependency, bad import). */
 function help(bin, args) {
   try {
     return execFileSync(process.execPath, [bin, ...args, "--help"], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NO_COLOR: "1" } });
   } catch (error) {
-    return `${error.stdout ?? ""}`;
+    if (`${error.stdout ?? ""}`.trim()) return `${error.stdout}`;
+    const lines = `${error.stderr ?? error.message}`.split("\n").map((l) => l.trim()).filter(Boolean);
+    const reason = lines.find((l) => /\b\w*Error\b|^error:/.test(l)) ?? lines[0] ?? `exit ${error.status}`;
+    throw new Error(`\`${[bin, ...args, "--help"].join(" ")}\` failed: ${reason}`);
   }
 }
 
@@ -78,32 +88,47 @@ function help(bin, args) {
 const mentions = (readme, bin, name) =>
   new RegExp(`\`(${bin} )?${name}(\`|[ \\]<\\[|])|(^|[\\s\`$])${bin} ${name}\\b`, "m").test(readme);
 
-/** Every `<bin> <command> --help` text, keyed by command. */
+/** Top-level help, its commands, and each command's help with its subcommands. */
 function helpsOf(binPath) {
   const top = help(binPath, []);
   const commands = listed(top, "commands");
-  return { top, commands, sub: new Map(commands.map(([c]) => [c, help(binPath, [c])])) };
+  const sub = new Map(commands.map(([c]) => [c, help(binPath, [c])]));
+  // `subcommands[N]:` lists, or `usage: <bin> <cmd> <a|b|c>`.
+  const usageSubs = (c, h) => h.match(new RegExp(`^usage: \\S+ ${c} <([a-z|-]+\\|[a-z|-]+)>`, "m"))?.[1].split("|") ?? [];
+  const subcommands = new Map([...sub].map(([c, h]) => [c, new Set([...listed(h, "subcommands").flat(), ...usageSubs(c, h)])]));
+  // Second words of two-level items (`dns zone list`) for bare `/ list` spans in tables.
+  const nested = new Set([...sub.values()].flatMap((h) => [...h.matchAll(/^\s+(.*)$/gm)].flatMap((m) => splitTop(m[1]).map((item) => item.split(/\s+/)[1]).filter((w) => /^[a-z][a-z0-9-]*$/.test(w ?? "")))));
+  return { top, commands, sub, subcommands, nested };
 }
 
-/** What follows `<bin> ` in inline code spans and fenced code lines (not prose; shell comments dropped). */
+/** What follows `<bin> ` in inline code spans and fenced code lines (not prose): shell comments dropped, `\` continuations joined, cut at `--`. */
 function codeInvocations(readme, bin) {
   const code = [];
   let fenced = false;
+  let pending = "";
   for (const line of readme.split("\n")) {
     if (/^\s*```/.test(line)) fenced = !fenced;
-    else if (fenced) code.push(line.replace(/\s#\s.*$/, ""));
-    else code.push(...[...line.matchAll(/`([^`]+)`/g)].map((m) => m[1]));
+    else if (fenced) {
+      const text = pending + line.replace(/\s#\s.*$/, "");
+      if (/\\\s*$/.test(text)) pending = text.replace(/\\\s*$/, " ");
+      else (code.push(text), (pending = ""));
+    } else code.push(...[...line.matchAll(/`([^`]+)`/g)].map((m) => m[1]));
   }
-  const at = new RegExp(`(?:^|[\\s|;&(]|\\$ )${bin} ([a-z][^|;&]*)`, "g");
-  return code.flatMap((c) => [...c.matchAll(at)].map((m) => m[1]));
+  const at = new RegExp(`(?:^|[\\s|;&(]|\\$ )${bin} ([a-z-][^|;&]*)`, "g");
+  // Flags after a bare `--` belong to the child command (`secrets-axi run -- node --inspect`).
+  return code.flatMap((c) => [...c.matchAll(at)].map((m) => m[1].split(/\s--(?:\s|$)/)[0].trim()));
 }
 
-/** Rows of README tables whose first cells are mostly this CLI's commands: `[firstWord, row]`. */
-function commandRows(readme, bin, commands) {
+/** Code spans in the first cell of rows of tables whose first cells are mostly commands: `[span, row]`. */
+function commandRows(readme, bin, isCommand) {
   const rows = [];
   const flush = (table) => {
-    const parsed = table.map((row) => [row.match(/^\| `(?:\S+-axi )?([^`\s]+)/)?.[1], row]).filter(([w]) => w);
-    if (parsed.length && parsed.filter(([w]) => commands.has(w)).length * 2 >= parsed.length) rows.push(...parsed);
+    const parsed = table
+      .map((row) => [row.split("|")[1] ?? "", row])
+      .flatMap(([cell, row]) => [...cell.matchAll(/`([^`]+)`/g)].map((m) => [m[1].replace(new RegExp(`^${bin}(\\s|$)`), "").trim() || bin, row]));
+    const firstOfRow = new Map(parsed.map(([span, row]) => [row, span]).reverse());
+    const heads = [...firstOfRow.values()];
+    if (heads.length && heads.filter((span) => isCommand(span.split(/\s/)[0])).length * 2 >= heads.length) rows.push(...parsed);
   };
   let table = [];
   for (const line of readme.split("\n")) {
@@ -117,6 +142,8 @@ function commandRows(readme, bin, commands) {
 const binsOf = (pkg) => Object.entries(typeof pkg.bin === "string" ? { [pkg.name]: pkg.bin } : (pkg.bin ?? {}));
 // Built-in on every AXI CLI (`update --check`, `-v/--version`) or generic.
 const ALWAYS = new Set(["--help", "--version", "--check", "--json"]);
+// package.json readmeCheck.inherit: { "mongo-rw-axi": "mongo-axi" } - that README documents the shared commands by reference.
+const inheritFrom = ignore.inherit ?? {};
 
 function checkCli(pkg, readmeFile, readme) {
   for (const [bin, rel] of binsOf(pkg)) {
@@ -125,46 +152,58 @@ function checkCli(pkg, readmeFile, readme) {
       fail(readmeFile, `${binPath} is missing - run the build first`);
       continue;
     }
-    const { top, commands, sub } = helpsOf(binPath);
-    // A monorepo package may document "every `<sibling>` command is included" instead of repeating them.
-    const inherited = new Set(
-      packages
-        .filter((p) => p !== pkg && readme.includes(`\`${p.name}\``))
-        .flatMap((p) => binsOf(p).flatMap(([, r]) => (existsSync(join(p.dir, r)) ? listed(help(join(p.dir, r), []), "commands").flat() : []))),
-    );
+    let helps;
+    let parentCommands = new Set();
+    try {
+      helps = helpsOf(binPath);
+      const parent = packages.find((p) => p.name === inheritFrom[pkg.name]);
+      if (parent) parentCommands = new Set(binsOf(parent).flatMap(([, r]) => listed(help(join(parent.dir, r), []), "commands").flat()));
+    } catch (error) {
+      fail(readmeFile, error.message);
+      continue;
+    }
+    const { top, commands, sub, subcommands, nested } = helps;
     for (const names of commands) {
       const [command] = names;
-      if (ignoredCommands.has(command) || inherited.has(command)) continue;
+      if (ignoredCommands.has(command) || parentCommands.has(command)) continue;
       if (!names.some((n) => mentions(readme, bin, n))) fail(readmeFile, `command \`${bin} ${command}\` (in --help) is not documented`);
-      for (const [subcommand] of listed(sub.get(command), "subcommands")) {
+      for (const subcommand of subcommands.get(command)) {
         if (ignoredCommands.has(`${command} ${subcommand}`)) continue;
         if (!new RegExp(`${command} ${subcommand}\\b|\`${subcommand}\\b`).test(readme)) warn(readmeFile, `subcommand \`${bin} ${command} ${subcommand}\` is not documented`);
       }
     }
-    const helps = [top, ...sub.values()].join("\n");
-    const known = flagsOf(helps);
+    const known = flagsOf([top, ...sub.values()].join("\n"));
     for (const flag of known) if (!ALWAYS.has(flag) && !ignoredFlags.has(flag) && !new RegExp(`${flag}(?![a-z0-9-])`).test(readme)) warn(readmeFile, `flag \`${flag}\` (in --help) is not documented`);
-    // Stale: the README names a command or flag the CLI no longer has.
-    const all = new Set([...commands.flat(), ...inherited, "update"]);
-    const rowNames = new Set([...all, bin]); // `| \`ts-axi\` |` is the home view
+
+    // Stale: the README names a command, subcommand or flag this CLI does not have.
+    const all = new Set([...commands.flat(), "update"]);
+    const aliasOf = new Map(commands.flatMap((names) => names.map((n) => [n, names[0]])));
+    const allSubcommands = new Set([...[...subcommands.values()].flatMap((s) => [...s]), ...nested]);
     const reported = new Set();
     const report = (key, message) => reported.has(key) || (reported.add(key), fail(readmeFile, message));
     const staleFlags = (text, where) => {
-      for (const flag of flagsOf(text)) if (!known.has(flag) && !ALWAYS.has(flag) && !ignoredFlags.has(flag) && !inheritedFlag(flag)) report(flag, `flag \`${flag}\` (${where}) is in no --help`);
+      for (const flag of flagsOf(text)) if (!known.has(flag) && !ALWAYS.has(flag) && !ignoredFlags.has(flag)) report(flag, `flag \`${flag}\` (${where}) is in no --help`);
+    };
+    /** `command [subcommand] ...`: the command must exist, and a word after a command with subcommands must be one of them. */
+    const staleCommand = (words, where) => {
+      const [word, next] = words;
+      if (!/^[a-z]/.test(word ?? "")) return;
+      if (!all.has(word) && !ignoredCommands.has(word)) return report(word, `\`${bin} ${word}\` (${where}) is not a command in --help`);
+      const subs = subcommands.get(aliasOf.get(word) ?? word);
+      if (subs?.size && /^[a-z][a-z0-9-]*$/.test(next ?? "") && !subs.has(next) && !ignoredCommands.has(`${word} ${next}`)) report(`${word} ${next}`, `\`${bin} ${word} ${next}\` (${where}) is not a subcommand in --help`);
     };
     for (const invocation of codeInvocations(readme, bin)) {
-      const word = invocation.split(/\s/)[0];
-      if (!all.has(word) && !ignoredCommands.has(word)) report(word, `\`${bin} ${word}\` is documented but ${word} is not a command in --help`);
-      staleFlags(invocation, `\`${bin} ${word} ...\``);
+      const words = invocation.split(/\s+/);
+      staleCommand(words, "code");
+      staleFlags(invocation, `\`${bin} ${invocation.slice(0, 40)}\``);
     }
-    const subcommands = new Set([...sub.values()].flatMap((h) => listed(h, "subcommands").flat()));
-    for (const [word, row] of commandRows(readme, bin, rowNames)) {
-      if (!rowNames.has(word) && !subcommands.has(word) && !ignoredCommands.has(word)) report(word, `README table row \`${word}\` is not a command in --help`);
-      staleFlags(row, `command table row \`${word}\``);
-    }
-
-    function inheritedFlag(flag) {
-      return packages.some((p) => p !== pkg && readme.includes(`\`${p.name}\``) && binsOf(p).some(([, r]) => existsSync(join(p.dir, r)) && flagsOf(Object.values(Object.fromEntries(helpsOf(join(p.dir, r)).sub)).join("\n")).has(flag)));
+    const isCommand = (w) => all.has(w) || allSubcommands.has(w) || w === bin;
+    for (const [span, row] of commandRows(readme, bin, isCommand)) {
+      const words = span.split(/\s+/);
+      if (words[0] === bin) continue;
+      if (all.has(words[0])) staleCommand(words, "command table");
+      else if (!allSubcommands.has(words[0]) && /^[a-z][a-z0-9-]*$/.test(words[0]) && !ignoredCommands.has(words[0])) report(words[0], `README table row \`${words[0]}\` is not a command in --help`);
+      staleFlags(row.split(/\s--(?:\s|$)/)[0], `command table row \`${words[0]}\``);
     }
   }
 }
@@ -175,10 +214,11 @@ function checkVersions(pkg, readmeFile, readme) {
   for (const m of readme.matchAll(new RegExp(`${pkg.name.replace(/[-/]/g, "\\$&")}@(\\d+\\.\\d+\\.\\d+)`, "g"))) if (m[1] !== pkg.version) fail(readmeFile, `pins ${pkg.name}@${m[1]}, package.json is ${pkg.version}`);
 }
 
-function checkOtherTools(readmeFile, readme, expectedFile) {
+/** The block must be the generated GitHub variant, or the npm variant readme-npm-links.mjs splices in before `npm publish`. */
+function checkOtherTools(readmeFile, readme, expectedFile, npmFile) {
   if (!existsSync(expectedFile)) return fail(readmeFile, `${expectedFile} is missing - run sync-other-tools.mjs in the axi-tools root`);
-  const expected = readFileSync(expectedFile, "utf-8").trimEnd();
-  if (block(readme) !== expected) fail(readmeFile, `"Other AXI tools" block differs from ${expectedFile} - run sync-other-tools.mjs in the axi-tools root`);
+  const accepted = [expectedFile, npmFile].filter((f) => f && existsSync(f)).map((f) => readFileSync(f, "utf-8").trimEnd());
+  if (!accepted.includes(block(readme))) fail(readmeFile, `"Other AXI tools" block differs from ${expectedFile} - run sync-other-tools.mjs in the axi-tools root`);
 }
 
 /** The README npm should show: the GitHub block swapped for the npm one, as readme-npm-links.mjs does at publish. */
@@ -228,7 +268,7 @@ if (npmAt !== -1) {
     const readme = readFileSync(readmeFile, "utf-8");
     checkCli(pkg, readmeFile, readme);
     checkVersions(pkg, readmeFile, readme);
-    checkOtherTools(readmeFile, readme, join(".github", "other-tools", `${pkg.name}.md`));
+    checkOtherTools(readmeFile, readme, join(".github", "other-tools", `${pkg.name}.md`), join(".github", "other-tools", `${pkg.name}.npm.md`));
   }
   if (mono && existsSync("README.md")) checkOtherTools("README.md", readFileSync("README.md", "utf-8"), join(".github", "other-tools", "repo.md"));
 }
