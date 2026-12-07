@@ -1,11 +1,11 @@
 name: Release
 
-# Stages BOTH packages on npm via Trusted Publishing (OIDC): no npm token is
-# stored anywhere. CI can only STAGE - a maintainer approves each with 2FA.
+# Publishes BOTH packages on npm via Trusted Publishing (OIDC): no npm token is
+# stored anywhere. Only a v* tag can publish: the `npm` environment accepts v* tags
+# only, each package's npm trusted publisher is bound to that environment, and a
+# tag ruleset lets only repository admins create, move or delete v* tags.
 #
-#   1. npm version patch && git push --follow-tags   (bumps root + both packages)
-#   2. npm stage list mongo-axi; npm stage list mongo-rw-axi   (npm >= 12)
-#   3. npm stage approve <stage-id>                   (prompts for 2FA)
+#   npm version patch && git push --follow-tags   (bumps root + both packages)
 on:
   push:
     tags: ["v*"]
@@ -15,8 +15,9 @@ permissions:
   id-token: write # required for npm trusted publishing
 
 jobs:
-  stage:
+  publish:
     runs-on: ubuntu-latest
+    environment: npm
     strategy:
       fail-fast: false
       matrix:
@@ -57,20 +58,10 @@ jobs:
         run: npm install -g npm@latest
       - if: steps.registry.outputs.published == 'false'
         working-directory: packages/${{ matrix.package }}
-        run: npm stage publish --ignore-scripts
-      - if: steps.registry.outputs.published == 'false'
-        name: How to approve
-        run: |
-          {
-            echo "### ${{ matrix.package }} staged, not yet public"
-            echo '```sh'
-            echo "npm stage list ${{ matrix.package }}"
-            echo "npm stage approve <stage-id>"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: npm publish --provenance --ignore-scripts
 
   github-release:
-    needs: stage
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write
