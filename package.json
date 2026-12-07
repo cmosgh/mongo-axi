@@ -12,8 +12,9 @@
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "safety:readme": "tsx scripts/safety-readme.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "check": "pnpm run typecheck && pnpm run test && pnpm run build && pnpm run build:skill -- --check && pnpm run safety:readme -- --check",
-    "version": "tsx scripts/sync-version.ts && git add packages/mongo-axi/package.json packages/mongo-rw-axi/package.json"
+    "check": "pnpm run typecheck && pnpm run test && pnpm run build && pnpm run build:skill -- --check && pnpm run safety:readme -- --check && pnpm run readme:check",
+    "version": "tsx scripts/sync-version.ts && git add packages/mongo-axi/package.json packages/mongo-rw-axi/package.json",
+    "readme:check": "node scripts/check-readme.mjs"
   },
   "license": "MIT",
   "engines": {
