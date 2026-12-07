@@ -53,18 +53,22 @@ function splitTop(line) {
   return out;
 }
 
-/** Items under a `commands[N]:` / `subcommands[N]:` header: the name plus any `(alias x)`. */
-function listed(help, header) {
+/** The indented lines of a `commands[N]:` / `subcommands[N]:` list, which may wrap. */
+function listBody(help, header) {
   const lines = help.split("\n");
   const i = lines.findIndex((l) => new RegExp(`^${header}\\[\\d+\\]:`).test(l));
-  if (i === -1) return [];
-  // The list may wrap over several indented lines.
+  if (i === -1) return "";
   const body = [];
   for (let j = i + 1; j < lines.length && /^\s+\S/.test(lines[j]); j++) {
     if (j > i + 1 && (!/^\s+[a-z][a-z0-9-]*(\s|,|$)/.test(lines[j]) || / = /.test(lines[j]))) break;
     body.push(lines[j].trim());
   }
-  return splitTop(body.join(", "))
+  return body.join(", ");
+}
+
+/** Items of such a list: the name plus any `(alias x)`. */
+function listed(help, header) {
+  return splitTop(listBody(help, header))
     .map((item) => [item.replace(/^\(none\)=.*/, "").split(/[\s=]/)[0], ...[...item.matchAll(/\balias ([a-z][a-z0-9-]*)/g)].map((m) => m[1])])
     .filter(([name]) => /^[a-z][a-z0-9-]*$/.test(name));
 }
@@ -97,7 +101,7 @@ function helpsOf(binPath) {
   const usageSubs = (c, h) => h.match(new RegExp(`^usage: \\S+ ${c} <([a-z|-]+\\|[a-z|-]+)>`, "m"))?.[1].split("|") ?? [];
   const subcommands = new Map([...sub].map(([c, h]) => [c, new Set([...listed(h, "subcommands").flat(), ...usageSubs(c, h)])]));
   // Second words of two-level items (`dns zone list`) for bare `/ list` spans in tables.
-  const nested = new Set([...sub.values()].flatMap((h) => [...h.matchAll(/^\s+(.*)$/gm)].flatMap((m) => splitTop(m[1]).map((item) => item.split(/\s+/)[1]).filter((w) => /^[a-z][a-z0-9-]*$/.test(w ?? "")))));
+  const nested = new Set([...sub.values()].flatMap((h) => splitTop(listBody(h, "subcommands")).map((item) => item.split(/\s+/)[1]).filter((w) => /^[a-z][a-z0-9-]*$/.test(w ?? ""))));
   return { top, commands, sub, subcommands, nested };
 }
 
@@ -124,7 +128,7 @@ function commandRows(readme, bin, isCommand) {
   const rows = [];
   const flush = (table) => {
     const parsed = table
-      .map((row) => [row.split("|")[1] ?? "", row])
+      .map((row) => [row.split(/(?<!\\)\|/)[1] ?? "", row])
       .flatMap(([cell, row]) => [...cell.matchAll(/`([^`]+)`/g)].map((m) => [m[1].replace(new RegExp(`^${bin}(\\s|$)`), "").trim() || bin, row]));
     const firstOfRow = new Map(parsed.map(([span, row]) => [row, span]).reverse());
     const heads = [...firstOfRow.values()];
@@ -200,10 +204,10 @@ function checkCli(pkg, readmeFile, readme) {
     const isCommand = (w) => all.has(w) || allSubcommands.has(w) || w === bin;
     for (const [span, row] of commandRows(readme, bin, isCommand)) {
       const words = span.split(/\s+/);
+      staleFlags(row.split(/\s--(?:\s|$)/)[0], `command table row \`${words[0]}\``);
       if (words[0] === bin) continue;
       if (all.has(words[0])) staleCommand(words, "command table");
       else if (!allSubcommands.has(words[0]) && /^[a-z][a-z0-9-]*$/.test(words[0]) && !ignoredCommands.has(words[0])) report(words[0], `README table row \`${words[0]}\` is not a command in --help`);
-      staleFlags(row.split(/\s--(?:\s|$)/)[0], `command table row \`${words[0]}\``);
     }
   }
 }
