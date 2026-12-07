@@ -40,7 +40,7 @@ MONGO_AXI_IT_IMAGE=mongo:3.7 pnpm run test:integration   # same suite on an olde
 pnpm run safety:readme      # render the safety matrix that test/integration/safety.test.ts verifies
 ```
 
-Both packages are released together: `npm version patch && git push --follow-tags` bumps the root and both packages, and the Release workflow stages both on npm for 2FA approval.
+Both packages are released together: `npm version patch && git push --follow-tags` bumps the root and both packages, and the Release workflow publishes both on npm (only from a `v*` tag, through the `npm` environment).
 
 MIT licensed.
 
